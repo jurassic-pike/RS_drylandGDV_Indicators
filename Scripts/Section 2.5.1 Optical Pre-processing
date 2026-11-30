@@ -1,0 +1,393 @@
+/*
+Section 2.5.1 Optical Pre-processing
+The below script runs the preprocessing workflow for Sentinel-2 optical imagery.  
+Outputs were exported as user assets and reused downstream.  
+Scripts are generally quite intensive and print() / Map.addLayer() calls are not used to avoid user memory errors.  
+We recommend decreasing temporal ranges or block muting specific sections if console inspection or map displays are desired.   
+The region of interest (roi) is given in this script as the bounding geometry of the study site (see README Acknowledgements).   
+==============================================================================================================================  
+*/  
+  
+// Set boundary  
+var roi = ee.Geometry.Rectangle([133.83891479833352, -21.308447602058035, 134.74273450367, -20.554716771639757]);  
+
+// Add buffer - the 200 m buffer is used consistently across scripts to support moving window operations for later textural analysis.  
+// All asset exports use the buffered region to ensure raster dimensions match in final stages of harmonisation.  
+var buffer = roi.buffer(200);  
+
+// Function to clip image collection ot buffered boundary  
+var clipper = function(image){  
+  return image.clip(buffer);  
+};  
+
+//--------------------------------Define Study Period:  
+// We used Aug 2018 - Dec 2020 based on results of the temporal assessment, comfirmed with BoM 3 month drought records:  
+// http://www.bom.gov.au/climate/maps/rainfall/?variable=rainfall&map=drought&period=3month&region=nat&year=2020&month=12&day=31  
+// We also excluded Feb, Mar, Apr of 2020 due to rains and associated greening response. 
+
+// Pre-Rainfall study period  
+var startDate1 = ee.Date('2018-08-01');  
+var endDate1 = ee.Date('2020-01-31');  
+// Post-Rainfall study period  
+var startDate2 = ee.Date('2020-06-01');  
+var endDate2 = ee.Date('2020-12-31');  
+  
+//function to filter imagery to the seperated strudy period:  
+function studyPeriod(collection){  
+  var p1 = collection.filterDate(startDate1, endDate1);  
+  var p2 = collection.filterDate(startDate2, endDate2);  
+  var period = p1.merge(p2);  
+  return period;  
+}  
+  
+//--------------------------------Prep S2:  
+// call in and filter Sentinel 2 datasets  
+var sent2 = ee.ImageCollection("COPERNICUS/S2_SR_HARMONIZED");  
+var s2sr = studyPeriod(sent2)  
+    .filterBounds(roi)  
+    .filter(ee.Filter.eq('SENSING_ORBIT_NUMBER', 88)) // 612 no filt || 408 filt  
+    .filter(ee.Filter.lte('CLOUDY_PIXEL_PERCENTAGE', 10));  
+      
+// Get projection details for imagery over site.  
+// NOTE: getInfo() calls are used consistently to bring proj details client-side and ensure consistently locked projections between asset import/exports  
+// getInfo() calls are ALWAYS used early in scripts and on individual variable calls. Use getInfo() with caution and never inside functions.    
+var proj10 = s2sr.first().select('B2').projection().getInfo(); // S2 10 m proj details  
+var proj20 = s2sr.first().select('B8A').projection().getInfo(); // S2 20 m proj details  
+var crs = proj10.crs; // CRS = same regardless of resolution  
+var transform10 = proj10.transform; // affine transforms for 10 m data  
+var transform20 = proj20.transform; // affine transforms for 20 m data  
+
+//--------------------------------Cloud / Shaddow mask using s2cloudless:  
+// https://developers.google.com/earth-engine/tutorials/community/sentinel-2-s2cloudless  
+
+var sent2cloud = ee.ImageCollection("COPERNICUS/S2_CLOUD_PROBABILITY");  
+var s2cloud = studyPeriod(sent2cloud)  
+  .filterBounds(roi);  
+    
+// Join cloud probability images to collection via system index values  
+var joined = ee.ImageCollection(ee.Join.saveFirst('s2cloudProb').apply({  
+  primary: s2sr,  
+  secondary: s2cloud,  
+  condition: ee.Filter.equals({leftField: 'system:index', rightField: 'system:index'})  
+}));  
+  
+// Extract and add cloud probability and cloud mask (prob > threshold) bands to collection  
+var addCloudBand = function(image){  
+  // Set cloud probability threshold  
+  var thresh = 50;  
+  // Get the s2cloudless image and select the probability band  
+  var prob = ee.Image(image.get('s2cloudProb')).select('probability');  
+  // Get cloud mask, i.e. probability values above the previously defined threshold  
+  var isCloud = prob.gte(thresh).rename('clouds');  
+  // Add probability and cloud mask as bands  
+  return image.addBands(ee.Image([isCloud]));  
+};  
+  
+// Run cloud shaddow component  
+var addShadowBand = function(image){  
+  // Identify water pixels using SCL band  
+  var notWater = image.select('SCL').neq(6);  
+  // Set a dark pixel threshold for NIR and scale factor for reflectance bands  
+  var threshNIR = 0.15;  
+  var SRbandScale = 1e4;  
+  // Identify dark NIR pixels that aren't water as potential cloud shadow  
+  var darkPixels = image.select('B8').lt(threshNIR * SRbandScale).multiply(notWater).rename('dark_pixels');  
+  // Use scene azimuth to determine direction to project cloud shadow from clouds (assumes UTM projection)  
+  var shadow_azimuth = ee.Number(90).subtract(ee.Number(image.get('MEAN_SOLAR_AZIMUTH_ANGLE')));  
+  // Set max distance (km) to search for cloud shadows from cloud edges  
+  var cloudProjection = 1;  
+  // Project shadows from clouds for the distance specified by the cloudProjection value input  
+  var cloudProj = image.select('clouds').directionalDistanceTransform(shadow_azimuth, cloudProjection*10)  
+    .reproject({'crs': image.select(0).projection(), 'scale': 100})  
+    .select('distance')  
+    .mask()  
+    .rename('cloud_transform');  
+  // Identify areas of intersection between dark pixels and cloud shadow projection  
+  var shadows = cloudProj.multiply(darkPixels).rename('shadows');  
+  // Add dark pixels, cloud Projection, and identified shadows as bands  
+  return image.addBands(ee.Image([shadows]));  
+};  
+  
+// add masks  
+var addMasks = function(image){  
+  var isCloudShadow = image.select('clouds').add(image.select('shadows')).gt(0);  
+  // remove small cloud patches and dilate remaining pixels by a cloudBuffer input  
+  var cloudBuffer = 50;  
+  // 20m scale is for speed, and assumes clouds don't require 10 m precision  
+  var cloudMask = (isCloudShadow.focalMin(2).focalMax(cloudBuffer*2/20)  
+    .reproject({'crs': image.select(0).projection(), 'scale': 20})  
+    .rename('cloudMask'));  
+  // invert cloud mask to apply over collection  
+  var notCloud = cloudMask.select('cloudMask').not();  
+  // Add mask to the image:  
+  return image.updateMask(notCloud);  
+};  
+  
+var masked = joined  
+  .map(addCloudBand)   
+  .map(addShadowBand)  
+  .map(addMasks);  
+  
+//--------------------------------Create daily mosaic stack:  
+var dailyMosaics = function(collection) {  
+  // Get distinct dates using server-side aggregation  
+  var dates = ee.List(collection.aggregate_array('system:time_start'))  
+    .map(function(timestamp) {  
+      return ee.Date(timestamp).format('YYYY-MM-dd');  
+    })  
+    .distinct();  
+  // Mosaic by date  
+  var mosaicByDate = function(dateStr) {  
+    var date = ee.Date(dateStr);  
+    var dayImages = collection.filterDate(date, date.advance(1, 'day'));  
+      
+    // set default projections as reference projections from first image:  
+    var proj10 = ee.Image(dayImages.first()).select('B2').projection();  
+    var proj20 = ee.Image(dayImages.first()).select('B8A').projection();  
+      
+    // mosaics  
+    var mosaic = dayImages.mosaic();  
+      
+    // set proj groups  
+    var bands10m = mosaic.select(['B2', 'B3', 'B4', 'B8'])    
+      .setDefaultProjection(proj10);  
+    var bands20m = mosaic.select(['B5', 'B6', 'B7', 'B8A', 'B11', 'B12'])  
+      .setDefaultProjection(proj20);  
+      
+    // combine  
+    var combined = bands10m.addBands(bands20m);  
+    return combined.set({  
+      'system:time_start': date.millis(),  
+      'date': dateStr   
+    });  
+  };  
+    
+  return ee.ImageCollection.fromImages(dates.map(mosaicByDate));  
+};  
+
+//--------------------------------Clip / scale mosaic stack: 
+
+var mosaics = dailyMosaics(masked).map(clipper);  
+  
+// scale sentinel 2 SR bands  
+function s2scale(image){  
+  var bands = image.select('B.*').multiply(0.0001);  
+  return image.addBands(bands, null, true);  
+}  
+var scaled = mosaics.map(s2scale);  
+    
+//--------------------------------Seperate / create 10 m and 20 m optical datasets:  
+  
+// seperate 10m scaled reflectance bands  
+var bands10 = scaled.map(function (image){  
+  var bands = image.select(['B2', 'B3', 'B4', 'B8']);  
+  return bands;  
+  });  
+  
+// reduce resolution of 10m pixels to 20m mean reflectance for 20 m dataset  
+// https://developers.google.com/earth-engine/guides/resample  
+var reduceRes = function(image){  
+    var bands10 = image.select(['B2', 'B3', 'B4', 'B8']);  
+    var reduced = bands10.reduceResolution({  
+    reducer: ee.Reducer.mean(),  
+    maxPixels: 4  
+  }).reproject({  
+    crs: crs,  
+    crsTransform: transform20  
+  });  
+  var image20 = image.select(['B5', 'B6', 'B7', 'B8A', 'B11', 'B12']).addBands(reduced);  
+  return image20;  
+};  
+  
+// apply to all images in collection   
+var bands20 = scaled.map(reduceRes);  
+
+//--------------------------------Calculate indices:  
+// 10 m data:
+var indices10 = function(image){  
+  // NDVI - Rouse  
+  var ndvi = image.normalizedDifference(['B8', 'B4']).rename('NDVI');  
+    
+  // Enhanced Vegetation Index (Huete et al., 2002. https://doi.org/10.1016/S0034-4257(02)00096-2)  
+  var evi = image.expression(  
+    '2.5 * ((NIR - RED) / ((NIR + 6 * RED - 7.5 * BLUE) + 1))', {  
+      'NIR': image.select('B8'),  
+      'RED': image.select('B4'),  
+      'BLUE': image.select('B2')  
+  }).rename('EVI');  
+    
+  // Modified Soil Adjusted Vegetation Index (MSAVI2 from Qi et al., 1994. https://doi.org/10.1016/0034-4257(94)90134-1)  
+  var msavi = image.expression(  
+    '((2 * NIR + 1) - sqrt((2 * NIR + 1) * (2 * NIR + 1) - 8 * (NIR - RED))) / 2', {  
+      'NIR': image.select('B8'),  
+      'RED': image.select('B4')  
+  }).rename('MSAVI');  
+    
+  var bands = ['NDVI', 'EVI', 'MSAVI'];  
+  return image.addBands(ndvi).addBands(evi).addBands(msavi).select(bands);  
+};  
+
+// 20 m data:  
+var indices20 = function(image){  
+  // Greenness indices:  
+  // NDVI - Rouse  
+  var ndvi = image.normalizedDifference(['B8', 'B4']).rename('NDVI');  
+    
+  // Enhanced Vegetation Index (Huete et al., 2022. https://doi.org/10.1016/S0034-4257(02)00096-2)  
+  var evi = image.expression(  
+    '2.5 * ((NIR - RED) / ((NIR + 6 * RED - 7.5 * BLUE) + 1))', {  
+      'NIR': image.select('B8'),  
+      'RED': image.select('B4'),  
+      'BLUE': image.select('B2')  
+  }).rename('EVI');  
+    
+  // Modified Soil Adjusted Vegetation Index (MSAVI2 from Qi et al., 1994. https://doi.org/10.1016/0034-4257(94)90134-1)  
+  var msavi = image.expression(  
+    '((2 * NIR + 1) - sqrt((2 * NIR + 1) * (2 * NIR + 1) - 8 * (NIR - RED))) / 2', {  
+      'NIR': image.select('B8'),  
+      'RED': image.select('B4')  
+  }).rename('MSAVI');  
+  
+  // Red edge Greenness indices:  
+  // NDVI705 (Evangelides & Nobajas, 2020. https://doi.org/10.1016/j.rsase.2019.100283)  
+  var ndvi705 = image.normalizedDifference(['B6', 'B5']).rename('NDVI_705');  
+    
+  // tripple red edge index (Al-Shammari et al., 2025)  
+  var trei = image.expression(  
+    '(RE2 - RE1) * (RE3 / (RE1 + pow(10, -10)))', {  
+      'RE1': image.select('B5'),  
+      'RE2': image.select('B6'),  
+      'RE3': image.select('B7')  
+    }).rename('TREI');  
+  
+  // clorophyll red edge index - https://doi.org/10.1078/0176-1617-00887  
+  var clre = image.expression(  
+    '(B7 / B5) -1', {  
+      'B7': image.select('B7'),  
+      'B5': image.select('B5'),  
+    }).rename('CLRE');  
+  
+  // Moisture sensative indices:  
+  // NOTE: for spectral fidelity and preservation of native 20 m measures, both NDMI and GVMI use the same SWIR and NIR bands  
+  // See Bretreger et al., 2020 (https://doi.org/10.1016/j.jhydrol.2020.125356) for Landsat implimentation of GVMI  
+  // + Pena-Arancibia et al., 2021 (https://doi.org/10.1016/j.jhydrol.2021.127044) on corrected transfer to Landsat from OG MODIS  
+  
+  // NormDiff Moisture Index (Gao, 1996. https://doi.org/10.1016/S0034-4257(96)00067-3)  
+  var ndmi = image.normalizedDifference(['B8A', 'B11']).rename('NDMI');  
+  
+  // Global Vegetation Moisture Index (Ceccato et al., 2002: https://doi.org/10.1016/S0034-4257(02)00037-8  
+   var gvmi = image.expression(  
+    '((NIR + 0.1) - (SWIR1 + 0.02)) / ((NIR + 0.1) + (SWIR1 + 0.02))', {  
+      'NIR': image.select('B8A'),  
+      'SWIR1': image.select('B11'),  
+    }).rename('GVMI');  
+
+  // Moisture Stress Index (Hunt & Rock, 1989. https://doi.org/10.1016/0034-4257(89)90046-1)  
+  var msi = image.select('B11').divide(image.select('B8A')).rename('MSI');  
+
+  var bands = ['NDVI', 'EVI', 'MSAVI', 'NDVI_705', 'TREI', 'CLRE', 'NDMI', 'GVMI', 'MSI'];  
+  
+  return image// add broadband greenness
+              .addBands(ndvi).addBands(evi).addBands(msavi)
+              //add narrowband greenness
+              .addBands(ndvi705).addBands(trei).addBands(clre)
+              //add moisture indices
+              .addBands(ndmi).addBands(gvmi).addBands(msi)
+              //keep only indices calculated
+              .select(bands);
+};
+
+// Add relevant indices to each dataset  
+var s210 = bands10.map(indices10);  
+var s220 = bands20.map(indices20);  
+  
+//--------------------------------Temporal summaries: 
+var temporalStats = function(imCol){
+  
+  // get band names of images in collection for later renaming
+  var bandNames = imCol.first().bandNames();
+  
+  // first get median
+  var median = imCol.median();
+  // get absolute deviation from median for each image
+  var deviation = function(image){
+    return image.subtract(median).abs();
+  };
+  var absDev = imCol.map(deviation);
+  // get the median of absolute deviations across collection
+  var MAD = absDev.median();
+  // rename MAD bands
+  var madNames = bandNames.map(function(name){
+    return ee.String(name).cat('_MAD');
+  });
+  var mad = MAD.rename(madNames);
+  
+  
+  // get 25th and 75th percentiles. Note percentile reducer automatically renames output bands to include suffix. Here '_p25' and '_p75'
+  var percentiles = imCol.reduce(ee.Reducer.percentile([25, 75]));
+  // isolate percentile bands and calculate interquartile range
+  var p25img = percentiles.select('.*_p25');
+  var p75img = percentiles.select('.*_p75');
+  var IQR = p75img.subtract(p25img);
+  // rename IQR bands. Note IQR image inherits '_p75' suffix from first input so rename uses .replace() rather than .cat()
+  var iqrNames = p75img.bandNames()
+  .map(function(name) {
+    return ee.String(name).replace('_p75', '_IQR');
+  });
+  var iqr = IQR.rename(iqrNames);
+  
+  
+  // get coefficient of dispersion (MAD / Median)
+  var CODIS = MAD.divide(median);
+  // rename coDis bands
+  var coDisNames = bandNames.map(function(name){
+    return ee.String(name).cat('_CoDis');
+  });
+  var coDis = CODIS.rename(coDisNames);
+  
+  
+  // get standard deviation
+  var stdDev = imCol.reduce(ee.Reducer.stdDev());
+  // rename stardard deviation bands
+  var stDevNames = bandNames.map(function(name){
+    return ee.String(name).cat('_stDev');
+  });
+  var stDev = stdDev.rename(stDevNames);
+  
+  // get mean and calculate coefficient of variation
+  var mean = imCol.mean();
+  var COVAR = stdDev.divide(mean);
+  // rename coVar bands
+  var cvNames = bandNames.map(function(name){
+    return ee.String(name).cat('_CoVar');
+  });
+  var coVar = COVAR.rename(cvNames);
+  
+  // return a single image holding all target bands
+  return median.addBands(percentiles).addBands(mad).addBands(iqr).addBands(stDev).addBands(coDis).addBands(coVar);
+};
+
+var final10 = temporalStats(s210);
+var final20 = temporalStats(s220);
+
+// Export 10m indices to assets
+Export.image.toAsset({
+  image: final10,
+  description: 'Export_10m_Optical',
+  assetId: 'projects/jamespike/assets/WesternDavenport_SentinelGDV/s2_10m_STACK',
+  region: buffer, // <-- NOTE: buffer is always the export region 
+  crs: crs,
+  crsTransform: transform10,
+  maxPixels: 1e13
+});
+
+// Export 20m indices to assets
+Export.image.toAsset({
+  image: final20,
+  description: 'Export_20m_Optical',
+  assetId: 'projects/jamespike/assets/WesternDavenport_SentinelGDV/s2_20m_STACK',
+  region: buffer,
+  crs: crs,
+  crsTransform: transform20,
+  maxPixels: 1e13
+});
