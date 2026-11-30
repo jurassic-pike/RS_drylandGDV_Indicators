@@ -1,0 +1,261 @@
+/*
+Section 2.4 Temporal Selection
+The below script runs the temporal assessment undertaken to select the study period.  
+Outputs were exported as CSV files, joined and analysed outside of GEE.  
+Scripts are generally quite processing intensive and print() / Map.addLayer() calls are not used to avoid user memory errors.  
+We recommend decreasing temporal ranges or block muting specific sections if console inspection or map displays are desired.   
+The region of interest (roi) is given in this script as the bounding geometry of the study site (see README Acknowledgements).   
+==============================================================================================================================  
+*/  
+  
+// Set boundary  
+var roi = ee.Geometry.Rectangle([133.83891479833352, -21.308447602058035, 134.74273450367, -20.554716771639757]);  
+  
+// function to clip all imagery in a collection to site boundry  
+var clipper = function(image){  
+  return image.clip(roi);  
+};  
+  
+//----------------------Prep the Sentinel-2 collection:
+  
+// call in sentinel 2 dataset  
+var sent2 = ee.ImageCollection("COPERNICUS/S2_SR_HARMONIZED");  
+  
+// Note: temporal search is constrained to period start: 2017-04-01 to catch all full months from start of the imported dataset  
+// https://developers.google.com/earth-engine/datasets/catalog/COPERNICUS_S2_SR_HARMONIZED  
+  
+// define period start / end  
+var startDate = ee.Date('2017-04-01');  
+var endDate = ee.Date('2024-12-31');  
+  
+// function to scale sentinel 2 bands to surface reflectance  
+function s2scale(image){  
+  var bands = image.select('B.*').multiply(0.0001);  
+  return image.addBands(bands, null, true);  
+}  
+  
+// function to cloud and shadow mask using in-house SCL band for temporal assessment  
+function sclmask(image) {  
+      var scl = image.select('SCL');  
+      var badPixels = scl.eq(1).or(scl.eq(3)).or(scl.eq(8)).or(scl.eq(9))  
+      return image.updateMask(badPixels.not());  
+}  
+  
+// filter s2 to the start and end date  
+var s2 = sent2.filterDate(startDate, endDate)   
+              // to the site boundary  
+              .filterBounds(roi)  
+              // the specific orbit (used here due to swath overlap to East of site, can be muted)  
+              .filter(ee.Filter.eq('SENSING_ORBIT_NUMBER', 88))  
+              // apply the scaling function to give surface reflectance  
+              .map(s2scale)  
+              // and apply the SCL band mask  
+              .map(sclmask);  
+  
+//----------------------Calculate indices:  
+  
+// function to calculate the indices used in the assessment  
+var indices = function(image){  
+    
+  // Enhanced Vegetation Index (Huete et al., 2002. https://doi.org/10.1016/S0034-4257(02)00096-2)  
+  var evi = image.expression(  
+    '2.5 * ((NIR - RED) / ((NIR + 6 * RED - 7.5 * BLUE) + 1))', {  
+      'NIR': image.select('B8'),  
+      'RED': image.select('B4'),  
+      'BLUE': image.select('B2')  
+  }).rename('EVI');  
+  
+  // NDVI705 (Evangelides & Nobajas, 2020. https://doi.org/10.1016/j.rsase.2019.100283)  
+  var ndvi705 = image.normalizedDifference(['B6', 'B5']).rename('NDVI_705');  
+    
+  // NormDiff Moisture Index (Gao, 1996. https://doi.org/10.1016/S0034-4257(96)00067-3)  
+  var ndmi = image.normalizedDifference(['B8A', 'B11']).rename('NDMI');  
+    
+  return image.addBands(evi).addBands(ndvi705).addBands(ndmi);  
+};  
+  
+// add and select out the three indices    
+var s2indices = s2.map(indices).select(['EVI', 'NDVI_705', 'NDMI']);  
+  
+//----------------------Aggregate to monthly medians:  
+  
+// function to group imagery by year, month and return a monthly median series  
+var monthlyMedians = function(collection) {  
+    
+  // get distinct dates for year and month of aquisition  
+  var months = ee.List(collection.aggregate_array('system:time_start'))  
+    .map(function(timestamp) {  
+      return ee.Date(timestamp).format('YYYY-MM');  
+  }).distinct();  
+      
+  // group into monthly image collections  
+  var medianByMonth = function(dateStr) {  
+    var date = ee.Date(dateStr);  
+    var monthlyImgs = collection.filterDate(date, date.advance(1, 'month'));  
+      
+    // take the median for each month   
+    var medians = monthlyImgs.median()  
+    // set a date property to record year and month  
+    .set({  
+      'system:time_start': date.millis(),  
+      'date': date.format('YYYY-MM')  
+    });  
+      
+  return medians;  
+};  
+  return ee.ImageCollection.fromImages(months.map(medianByMonth));  
+};  
+  
+var s2medians = monthlyMedians(s2indices).map(clipper);  
+
+//----------------------Z-score normalisation:  
+  
+// create a time series of monthly z-score images  
+// where Z for a given pixel (x) = (x - temporal mean) / standard deviation  
+  
+// get a mean image from the S2 monthly median collection  
+var s2mean = s2medians.mean();  
+  
+// get the starndard deviation from the same series   
+// the standard deviation reducer appends '_stdDev' to band names so we also rename  
+var s2stDev = s2medians.reduce(ee.Reducer.stdDev()).rename(s2mean.bandNames());  
+  
+// this function takes an input collection of monthly images and the corresponding mean   
+// and (name corrected) standard deviation images of the period to return z-scores of all bands  
+  
+var zSeries = function(collection, mean, stDev){  
+  // set a function to append '_Z' to band names  
+  var renameZ = collection.first().bandNames().map(function(name){  
+    return ee.String(name).cat('_Z');  
+  });  
+    
+  // use the mean and standard dev to get monthly Z-scores  
+  return collection.map(function(image){  
+    var z = (image.subtract(mean))  
+                  .divide(stDev)  
+                  .rename(renameZ);  
+    return z.copyProperties(image, ['system:time_start', 'date']);  
+  });  
+};    
+  
+// use the function to get z-scores  
+var Zs2 = zSeries(s2medians, s2mean, s2stDev);  
+  
+//----------------------Palmer Drought Severity Index from TerraClimate:  
+  
+// TerraClimate is monthly (no need to composite) and has an extensive historic record  
+// While we only inspect trends over the period of data availability for S2, the long term reference  
+// period is used to provide long-term climate context (Terra start date to S2 end date)  
+  
+// import dataset  
+var terra = ee.ImageCollection("IDAHO_EPSCOR/TERRACLIMATE").select('pdsi');  
+  
+// filter PDSI to the s2 start and end date  
+var recent = terra.filterDate(startDate, endDate)  
+                  // filter and clip to site  
+                  .filterBounds(roi)  
+                  .map(clipper)  
+                  // scale PDSI by factor provided in the data catalogue: https://developers.google.com/earth-engine/datasets/catalog/IDAHO_EPSCOR_TERRACLIMATE  
+                  .map(function(image){  
+                    return image.multiply(0.01);  
+                  })  
+                  // Terra also holds dates differently to S2 so we'll format to Year-Month  
+                  .map(function(image){  
+                    var date = ee.Date.parse('YYYYMM', ee.String(image.get('system:index')));  
+                    return image.set('date', date.format('YYYY-MM'));  
+                  });  
+  
+// do the same for the long term reference period  
+var ref = terra.filterDate('1958-01-01', endDate)  
+              .filterBounds(roi)  
+              .map(clipper)  
+              .map(function(image){  
+                return image.multiply(0.01);  
+              });  
+  
+// take the mean and standard deviation from the long term refernce  
+var refMean = ref.mean();  
+var refStDev = ref.reduce(ee.Reducer.stdDev()).rename(refMean.bandNames());  // hit 'em with the rename  
+  
+// apply the z-score function using the long term reference mean and standard deviation  
+var Zpdsi = zSeries(recent, refMean, refStDev);  
+  
+var pdsiExport = Zpdsi.map(function(image){  
+  var date = image.get('date');  
+  var mean = image.reduceRegion({  
+    reducer: ee.Reducer.mean(),  
+    geometry: roi,  
+    scale: 4683,  
+    maxPixels: 1e13,  
+    bestEffort: true  
+  });  
+    
+  return ee.Feature(null, mean).set('Date', date);  
+});  
+  
+// Export PDSI z-scores - complete monthly series  
+Export.table.toDrive({  
+  collection: pdsiExport,  
+  description: 'PDSI_monthly_zscores',  
+  fileFormat: 'CSV',  
+  selectors: ['Date', 'pdsi_Z']  
+});  
+  
+var s2Export = Zs2.map(function(image){  
+  var date = image.get('date');  
+  var mean = image.reduceRegion({  
+    reducer: ee.Reducer.mean(),  
+    geometry: roi,  
+    scale: 20,  
+    maxPixels: 1e13,  
+    bestEffort: true  
+  });  
+    
+  return ee.Feature(null, mean).set('Date', date);  
+});  
+  
+// Export S2 z-scores - monthly series with gaps  
+Export.table.toDrive({  
+  collection: s2Export,  
+  description: 'S2_monthly_zscores',  
+  fileFormat: 'CSV',  
+  selectors: ['Date', 'EVI_Z', 'NDVI_705_Z', 'NDMI_Z']  
+});  
+
+//----------------------CHIRPS Daily Rainfall:  
+// For additional context we added CHRIPS daily rainfall and plotted on secondary axis. Figure available in supplementary materials of associated Zenodo repo. 
+  
+// import dataset - here using the CHIRPS V.3 ERA5-based reanalysis rather than near real-time product  
+var chirps = ee.ImageCollection('UCSB-CHC/CHIRPS/V3/DAILY_RNL');  
+
+// CHIRPS properties are seperate for Year, Month, Day but system:index holds full date string we use to get intuative date  
+var chirpsDate = function(image){  
+  var date = ee.Date.parse('YYYYMMdd', ee.String(image.get('system:index')));  
+  return image.set('Date', date.format('YYYY-MM-dd'));  
+};  
+  
+// filter to study period and site  
+var rain = chirps.filterDate(startDate, endDate)  
+                 .filterBounds(roi)  
+                 .map(chirpsDate)  
+                 .map(clipper);  
+  
+// get the daily mean rainfall for the site  
+var rainExport = rain.map(function(image){  
+  var date = image.get('Date');  
+  var mean = image.reduceRegion({  
+    reducer: ee.Reducer.mean(),  
+    geometry: roi,  
+    scale: 5566,  
+    maxPixels: 1e13,  
+    bestEffort: true  
+  });  
+  return ee.Feature(null, mean).set('Date', date);  
+});  
+  
+Export.table.toDrive({  
+  collection: rainExport,  
+  description: 'CHIRPS_daily_mean',  
+  fileFormat: 'CSV',  
+  selectors: ['Date', 'precipitation']  
+});  
