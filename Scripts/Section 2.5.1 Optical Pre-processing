@@ -23,7 +23,7 @@ var clipper = function(image){
 //--------------------------------Define Study Period:  
 // We used Aug 2018 - Dec 2020 based on results of the temporal assessment, comfirmed with BoM 3 month drought records:  
 // http://www.bom.gov.au/climate/maps/rainfall/?variable=rainfall&map=drought&period=3month&region=nat&year=2020&month=12&day=31  
-// We also excluded Feb, Mar, Apr of 2020 due to rains and associated greening response. 
+// We also excluded Feb, Mar, Apr, May of 2020 due to rains and associated greening response. 
 
 // Pre-Rainfall study period  
 var startDate1 = ee.Date('2018-08-01');  
